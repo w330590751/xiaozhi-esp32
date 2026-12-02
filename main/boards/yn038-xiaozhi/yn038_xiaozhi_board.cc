@@ -2,7 +2,6 @@
 #include "button.h"
 #include "codecs/no_audio_codec.h"
 #include "config.h"
-#include "dashboard_display.h"
 #include "ht1621_sniffer.h"
 #include "mcp_server.h"
 #include "wifi_board.h"
@@ -10,6 +9,7 @@
 #include <lwip/ip6_addr.h>
 
 #ifdef CONFIG_YN038_TFT_DISPLAY
+#include "dashboard_display.h"
 #include "display/lcd_display.h"
 #include "st7735s_panel.h"
 #include <driver/spi_common.h>
@@ -75,9 +75,8 @@ private:
         });
     }
 
-    // The panel shows air data plus the assistant's last turn and the weather.
-    // Both come from the PC service over the LAN, so the board keeps working while
-    // the device sits idle and is not holding a chat session.
+#ifdef CONFIG_YN038_TFT_DISPLAY
+    // Refresh local air readings on the status board without depending on a PC service.
     void StartDashboard() {
         xTaskCreate(&Yn038XiaozhiBoard::DashboardTask, "dashboard", 7168, this, 2, nullptr);
     }
@@ -88,68 +87,6 @@ private:
             board->RefreshAir();
             vTaskDelay(pdMS_TO_TICKS(1000));
         }
-    }
-
-    static std::string HttpGetText(const char* url, int timeout_ms) {
-        esp_http_client_config_t config = {};
-        config.url = url;
-        config.method = HTTP_METHOD_GET;
-        config.timeout_ms = timeout_ms;
-        config.disable_auto_redirect = true;
-        esp_http_client_handle_t client = esp_http_client_init(&config);
-        if (client == nullptr) return {};
-        std::string body;
-        if (esp_http_client_open(client, 0) == ESP_OK) {
-            esp_http_client_fetch_headers(client);
-            char buffer[256];
-            int read = 0;
-            while ((read = esp_http_client_read(client, buffer, sizeof(buffer))) > 0) {
-                body.append(buffer, read);
-                if (body.size() > 4096) break;
-            }
-            const int status = esp_http_client_get_status_code(client);
-            if (status < 200 || status >= 300) body.clear();
-        }
-        esp_http_client_close(client);
-        esp_http_client_cleanup(client);
-        return body;
-    }
-
-    bool RefreshDashboard() {
-        const std::string body = HttpGetText(DASHBOARD_URL, 4000);
-        if (body.empty()) return false;
-        cJSON* root = cJSON_Parse(body.c_str());
-        if (root == nullptr) return false;
-
-        auto* weather = cJSON_GetObjectItem(root, "weather");
-        if (cJSON_IsObject(weather)) {
-            auto* text = cJSON_GetObjectItem(weather, "text");
-            auto* temp = cJSON_GetObjectItem(weather, "temp");
-            auto* high = cJSON_GetObjectItem(weather, "high");
-            auto* low = cJSON_GetObjectItem(weather, "low");
-            char line[64];
-            if (cJSON_IsString(text) && cJSON_IsNumber(temp)) {
-                if (cJSON_IsNumber(high) && cJSON_IsNumber(low)) {
-                    snprintf(line, sizeof(line), "%s %dC %d/%dC", text->valuestring,
-                             temp->valueint, high->valueint, low->valueint);
-                } else {
-                    snprintf(line, sizeof(line), "%s %dC", text->valuestring, temp->valueint);
-                }
-                display_->SetWeather(line);
-            }
-        }
-
-        auto* qa = cJSON_GetObjectItem(root, "qa");
-        if (cJSON_IsObject(qa)) {
-            auto* q = cJSON_GetObjectItem(qa, "q");
-            auto* a = cJSON_GetObjectItem(qa, "a");
-            if (cJSON_IsString(q) || cJSON_IsString(a)) {
-                display_->SetQa(cJSON_IsString(q) ? q->valuestring : "",
-                                cJSON_IsString(a) ? a->valuestring : "");
-            }
-        }
-        cJSON_Delete(root);
-        return true;
     }
 
     void RefreshAir() {
@@ -169,6 +106,7 @@ private:
                             static_cast<float>(num("tvoc_mg_m3", -1)));
         cJSON_Delete(root);
     }
+#endif
 
     void StartEnvironmentPush() {
         xTaskCreate(&Yn038XiaozhiBoard::EnvironmentPushTask, "env_push", 6144, this, 2,

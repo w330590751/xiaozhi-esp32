@@ -25,13 +25,20 @@ jobs:
       - name: Build firmware
         shell: bash
         run: |
+          set -e
           source "$IDF_PATH/export.sh"
           idf.py --version
-          python scripts/build.py yn038-xiaozhi --name "${{ matrix.variant }}"
+          python scripts/build.py yn038-xiaozhi --name "${{ matrix.variant }}" --language zh-CN --wake-word nihaoxiaozhi
+          cd build
+          test "$(wc -c < xiaozhi.bin)" -le $((0x3f0000))
+          sha256sum xiaozhi.bin merged-binary.bin > SHA256SUMS
 
       - name: Upload firmware
         uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.variant }}-${{ github.sha }}
-          path: build/merged-binary.bin
+          path: |
+            build/xiaozhi.bin
+            build/merged-binary.bin
+            build/SHA256SUMS
           if-no-files-found: error

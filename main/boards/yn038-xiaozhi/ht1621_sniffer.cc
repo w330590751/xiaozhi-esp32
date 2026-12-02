@@ -31,8 +31,6 @@ constexpr std::array<uint8_t, 10> kSevenSegment = {
 
 constexpr DigitAnchor kTempTens[] = {{0x16, 1}, {0xDB, 2}};
 constexpr DigitAnchor kTempOnes[] = {{0xBF, 0}, {0x16, 1}, {0x7F, 9}};
-constexpr DigitAnchor kHumidityTens[] = {{0x7D, 5}};
-constexpr DigitAnchor kHumidityOnes[] = {{0x76, 4}, {0xFF, 8}, {0x7F, 9}};
 constexpr DigitAnchor kTvocOnes[] = {{0x6C, 4}, {0xBE, 6}, {0xFE, 8}};
 constexpr DigitAnchor kTvocTenths[] = {{0xD7, 2}, {0xF5, 3}};
 constexpr DigitAnchor kTvocHundredths[] = {{0x61, 1}};
@@ -40,10 +38,6 @@ constexpr DigitAnchor kTvocLeading[] = {{0xFB, 0}};
 constexpr DigitAnchor kHchoOnes[] = {{0xF5, 2}, {0xBD, 5}, {0xE1, 7}, {0xBF, 9}};
 constexpr DigitAnchor kHchoTenths[] = {{0xFB, 0}, {0x61, 1}};
 constexpr DigitAnchor kHchoHundredths[] = {{0xFB, 0}};
-constexpr DigitAnchor kCo2Ones[] = {{0x60, 0}, {0xBF, 5}};
-constexpr DigitAnchor kCo2Tens[] = {{0xFA, 0}, {0xD6, 2}, {0xFD, 9}};
-constexpr DigitAnchor kCo2Hundreds[] = {{0x6D, 4}, {0xBD, 5}};
-constexpr DigitAnchor kCo2Thousands[] = {{0xFB, 0}};
 
 int Popcount8(uint8_t value) {
     int count = 0;
@@ -59,6 +53,17 @@ int DecodeDigit(uint8_t raw, const DigitAnchor (&anchors)[N]) {
     for (const auto& anchor : anchors) {
         if (anchor.raw == raw) {
             return anchor.digit;
+        }
+    }
+
+    // The panel's shared segment line for bit 0x40 drops out intermittently.
+    // A dropped frame is therefore exactly one confirmed pattern with that bit
+    // cleared: 0xFB (0) arrives as 0xBB and 0x61 (1) as 0x21, which the segment
+    // inference below would otherwise report as 8 and 7. Such a frame is not a
+    // digit at all, so leave the field unchanged instead of publishing it.
+    for (const auto& anchor : anchors) {
+        if (raw != anchor.raw && (raw | 0x40U) == anchor.raw) {
+            return -1;
         }
     }
 
@@ -362,6 +367,15 @@ void Ht1621Sniffer::DecodeTransaction() {
         data_hex[nibble_index] = HexNibble(value);
     }
     data_hex[nibble_count] = '\0';
+    if (start_address <= 24 && start_address + nibble_count >= 32) {
+        co2_.Observe(ram_.data() + 24, esp_timer_get_time());
+    }
+
+    // Both digits must come from this write, not leftovers in the RAM mirror.
+    if (start_address <= 6 && start_address + nibble_count >= 10) {
+        humidity_.Observe((ram_[6] << 4U) | ram_[7],
+                          (ram_[8] << 4U) | ram_[9], esp_timer_get_time());
+    }
 
     char ram_hex[kRamNibbles + 1] = {};
     for (size_t address = 0; address < kRamNibbles; ++address) {
@@ -410,9 +424,11 @@ void Ht1621Sniffer::SettleLoop() {
             continue;
         }
         const int64_t now = esp_timer_get_time();
-        const bool quiet = now - last_write_us_ >= 200000;
-        const bool stale = now - pending_since_us_ >= 1500000;
-        if (!quiet && !stale) {
+        // Decode only after the bus has gone quiet. A refresh rewrites the
+        // panel in bursts, and a snapshot taken mid-burst mixes old and new
+        // segment data (0 reading as 8, 1 as 7). Waiting for silence keeps
+        // those frames out entirely.
+        if (now - last_write_us_ < 200000) {
             continue;
         }
         std::array<uint8_t, kRamNibbles> ram_snapshot;
@@ -438,8 +454,16 @@ void Ht1621Sniffer::UpdateEnvironmentReading(
 
     const int temp_tens = valid[1] ? DecodeDigit(bytes[1], kTempTens) : -1;
     const int temp_ones = valid[2] ? DecodeDigit(bytes[2], kTempOnes) : -1;
-    const int humidity_tens = valid[3] ? DecodeDigit(bytes[3], kHumidityTens) : -1;
-    const int humidity_ones = valid[4] ? DecodeDigit(bytes[4], kHumidityOnes) : -1;
+    // Segment inference can misread a torn frame as a plausible digit, so the
+    // temperature is only published after two settled frames agree.
+    if (temp_tens >= 0 && temp_ones >= 0) {
+        temperature_.Observe(temp_tens, temp_ones, esp_timer_get_time());
+    }
+    // Humidity digits are not rewritten while they stay constant. Decode the
+    // complete settled snapshot so a reboot can recover the current value.
+    if (valid[3] && valid[4]) {
+        humidity_.Observe(bytes[3], bytes[4], esp_timer_get_time());
+    }
 
     const int tvoc_d0 = valid[5] ? DecodeDigit(bytes[5], kTvocOnes) : -1;
     const int tvoc_d1 = valid[6] ? DecodeDigit(bytes[6], kTvocTenths) : -1;
@@ -450,40 +474,28 @@ void Ht1621Sniffer::UpdateEnvironmentReading(
     const int hcho_d1 = valid[10] ? DecodeDigit(bytes[10], kHchoTenths) : -1;
     const int hcho_d2 = valid[11] ? DecodeDigit(bytes[11], kHchoHundredths) : -1;
 
-    const int co2_d0 = valid[12] ? DecodeDigit(bytes[12], kCo2Ones) : -1;
-    const int co2_d1 = valid[13] ? DecodeDigit(bytes[13], kCo2Tens) : -1;
-    const int co2_d2 = valid[14] ? DecodeDigit(bytes[14], kCo2Hundreds) : -1;
-    const int co2_d3 = valid[15] ? DecodeDigit(bytes[15], kCo2Thousands) : -1;
 
-    const bool temperature_valid = temp_tens >= 0 && temp_ones >= 0;
-    const bool humidity_valid = humidity_tens >= 0 && humidity_ones >= 0;
-    const bool tvoc_valid = tvoc_d0 >= 0 && tvoc_d1 >= 0 && tvoc_d2 >= 0 && tvoc_d3 >= 0;
-    const bool hcho_valid = hcho_d0 >= 0 && hcho_d1 >= 0 && hcho_d2 >= 0;
-    const bool co2_valid = co2_d0 >= 0 && co2_d1 >= 0 && co2_d2 >= 0 && co2_d3 >= 0;
+    const int64_t now_us = esp_timer_get_time();
+    if (tvoc_d0 >= 0 && tvoc_d1 >= 0 && tvoc_d2 >= 0 && tvoc_d3 >= 0) {
+        tvoc_.Observe(tvoc_d3 * 1000 + tvoc_d2 * 100 + tvoc_d1 * 10 + tvoc_d0, now_us);
+    }
+    if (hcho_d0 >= 0 && hcho_d1 >= 0 && hcho_d2 >= 0) {
+        hcho_.Observe(hcho_d2 * 100 + hcho_d1 * 10 + hcho_d0, now_us);
+    }
 
+    const int temperature = temperature_.Reading(now_us);
+    const bool temperature_valid = temperature >= 0;
+    const int humidity = humidity_.Reading(now_us);
+    const bool humidity_valid = humidity >= 0;
+    const int tvoc = tvoc_.Reading();
+    const bool tvoc_valid = tvoc >= 0;
+    const int hcho = hcho_.Reading();
+    const bool hcho_valid = hcho >= 0;
     portENTER_CRITICAL(&reading_lock_);
-    temperature_valid_ = temperature_valid;
-    humidity_valid_ = humidity_valid;
-    tvoc_valid_ = tvoc_valid;
-    hcho_valid_ = hcho_valid;
-    co2_valid_ = co2_valid;
-    if (temperature_valid) {
-        temperature_c_ = temp_tens * 10 + temp_ones;
-    }
-    if (humidity_valid) {
-        humidity_percent_ = humidity_tens * 10 + humidity_ones;
-    }
-    if (tvoc_valid) {
-        tvoc_thousandths_mg_m3_ =
-            tvoc_d3 * 1000 + tvoc_d2 * 100 + tvoc_d1 * 10 + tvoc_d0;
-    }
-    if (hcho_valid) {
-        hcho_thousandths_mg_m3_ = hcho_d2 * 100 + hcho_d1 * 10 + hcho_d0;
-    }
-    if (co2_valid) {
-        co2_ppm_ = co2_d3 * 1000 + co2_d2 * 100 + co2_d1 * 10 + co2_d0;
-    }
-    reading_timestamp_us_ = esp_timer_get_time();
+    const int co2 = co2_.Reading(now_us);
+    const bool co2_valid = co2 >= 0;
+
+    reading_timestamp_us_ = now_us;
     portEXIT_CRITICAL(&reading_lock_);
 
     if (temperature_valid || humidity_valid || tvoc_valid || hcho_valid || co2_valid) {
@@ -513,16 +525,16 @@ std::string Ht1621Sniffer::GetReadingJson() const {
     std::array<bool, kRamNibbles> ram_valid;
 
     portENTER_CRITICAL(&reading_lock_);
-    temperature = temperature_c_;
-    humidity = humidity_percent_;
-    co2 = co2_ppm_;
-    hcho = hcho_thousandths_mg_m3_;
-    tvoc = tvoc_thousandths_mg_m3_;
-    temperature_valid = temperature_valid_;
-    humidity_valid = humidity_valid_;
-    co2_valid = co2_valid_;
-    hcho_valid = hcho_valid_;
-    tvoc_valid = tvoc_valid_;
+    temperature = temperature_.Reading(esp_timer_get_time());
+    humidity = humidity_.Reading(esp_timer_get_time());
+    co2 = co2_.Reading(esp_timer_get_time());
+    hcho = hcho_.Reading();
+    tvoc = tvoc_.Reading();
+    temperature_valid = temperature >= 0;
+    humidity_valid = humidity >= 0;
+    co2_valid = co2 >= 0;
+    hcho_valid = hcho >= 0;
+    tvoc_valid = tvoc >= 0;
     timestamp_us = reading_timestamp_us_;
     ram = ram_;
     ram_valid = ram_valid_;

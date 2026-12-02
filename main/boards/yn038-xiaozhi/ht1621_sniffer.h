@@ -1,5 +1,10 @@
 #pragma once
 
+#include "humidity_decoder.h"
+#include "co2_decoder.h"
+#include "stable_value.h"
+#include "temperature_decoder.h"
+
 #include <driver/gpio.h>
 #include <esp_attr.h>
 #include <freertos/FreeRTOS.h>
@@ -68,16 +73,13 @@ private:
     std::array<uint8_t, kRamNibbles> ram_{};
     std::array<bool, kRamNibbles> ram_valid_{};
     mutable portMUX_TYPE reading_lock_ = portMUX_INITIALIZER_UNLOCKED;
-    int temperature_c_ = 0;
-    int humidity_percent_ = 0;
-    int co2_ppm_ = 0;
-    int hcho_thousandths_mg_m3_ = 0;
-    int tvoc_thousandths_mg_m3_ = 0;
-    bool temperature_valid_ = false;
-    bool humidity_valid_ = false;
-    bool co2_valid_ = false;
-    bool hcho_valid_ = false;
-    bool tvoc_valid_ = false;
+    TemperatureDecoder temperature_;
+    HumidityDecoder humidity_;
+    // Values move slowly here; a jump bigger than these steps is a dropped
+    // segment until it has lasted 45 seconds.
+    Co2Decoder co2_;
+    StableValue<0, 999, 20> hcho_;
+    StableValue<0, 9999, 20> tvoc_;
     int64_t reading_timestamp_us_ = 0;
     std::array<RecentWrite, kRecentWrites> recent_writes_{};
     size_t recent_write_index_ = 0;
