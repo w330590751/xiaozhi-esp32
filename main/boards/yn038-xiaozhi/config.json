@@ -5,7 +5,8 @@
         {
             "name": "yn038-xiaozhi",
             "sdkconfig_append": [
-                "CONFIG_YN038_TFT_DISPLAY=n"
+                "CONFIG_YN038_TFT_DISPLAY=n",
+                "CONFIG_LWIP_IPV6_AUTOCONFIG=y"
             ]
         },
         {
