@@ -26,17 +26,13 @@
 #define HT1621_SNIFFER_GPIO_WR   GPIO_NUM_9
 #define HT1621_SNIFFER_GPIO_DATA GPIO_NUM_10
 
-// 音箱（open-xiaoai speaker-brain）保存读数，环境问答由它回答，不依赖电脑。
-// 优先走音箱的公网 IPv6（跨网段唯一可靠路径），失败再退回局域网 IPv4。
-#define ENVIRONMENT_PUSH_URL "http://192.168.1.54:4399/env"
-#define ENVIRONMENT_PUSH_URL_IPV6 "http://[240e:337:12:5800:5aea:1fff:fe2d:9a4a]:4399/env"
-#define ENVIRONMENT_PUSH_INTERVAL_MS 3000
+// Debian 常驻小智服务（经路由器 Tailscale 直连，不依赖本地电脑）。
+// 定时上报 HT1621 读数给 Debian（Debian 自动缓存并同步至音箱），彩屏每 60 秒拉取天气与在线状态。
+#define ENVIRONMENT_PUSH_URL "http://100.78.27.78:8003/internal/environment/push"
+#define ENVIRONMENT_PUSH_INTERVAL_MS 5000
+#define ENVIRONMENT_PUSH_ENABLED 1
 
-// 设备当前与音箱不在同一网段，推送会每 3 秒超时一次，先关闭（改回 1 即恢复）。
-#define ENVIRONMENT_PUSH_ENABLED 0
-
-// Legacy endpoint retained for the dormant dashboard parser; the active refresh task is local.
-#define DASHBOARD_URL "http://10.0.0.185:8003/internal/dashboard"
-#define DASHBOARD_REFRESH_MS 5000
+#define DASHBOARD_URL "http://100.78.27.78:8003/internal/dashboard"
+#define DASHBOARD_REFRESH_MS 60000
 
 #endif  // _BOARD_CONFIG_H_

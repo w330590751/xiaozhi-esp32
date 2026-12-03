@@ -75,16 +75,90 @@ private:
         });
     }
 
+    static bool IsWifiReady() {
+        auto* netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+        esp_netif_ip_info_t info = {};
+        return netif && esp_netif_is_netif_up(netif) &&
+               esp_netif_get_ip_info(netif, &info) == ESP_OK && info.ip.addr != 0;
+    }
+
 #ifdef CONFIG_YN038_TFT_DISPLAY
-    // Refresh local air readings on the status board without depending on a PC service.
+    // Refresh local air readings every 1s and pull weather/online status from Debian every 60s.
     void StartDashboard() {
         xTaskCreate(&Yn038XiaozhiBoard::DashboardTask, "dashboard", 7168, this, 2, nullptr);
     }
 
+    static std::string HttpGetText(const char* url, int timeout_ms) {
+        esp_http_client_config_t config = {};
+        config.url = url;
+        config.method = HTTP_METHOD_GET;
+        config.timeout_ms = timeout_ms;
+        config.disable_auto_redirect = true;
+        esp_http_client_handle_t client = esp_http_client_init(&config);
+        if (client == nullptr) return {};
+        std::string body;
+        if (esp_http_client_open(client, 0) == ESP_OK) {
+            esp_http_client_fetch_headers(client);
+            char buffer[256];
+            int read = 0;
+            while ((read = esp_http_client_read(client, buffer, sizeof(buffer))) > 0) {
+                body.append(buffer, read);
+                if (body.size() > 4096) break;
+            }
+            const int status = esp_http_client_get_status_code(client);
+            if (status < 200 || status >= 300) body.clear();
+        }
+        esp_http_client_close(client);
+        esp_http_client_cleanup(client);
+        return body;
+    }
+
+    bool RefreshWeather() {
+        if (!IsWifiReady()) {
+            display_->SetOnline(false);
+            return false;
+        }
+        const std::string body = HttpGetText(DASHBOARD_URL, 4000);
+        if (body.empty()) {
+            display_->SetOnline(false);
+            return false;
+        }
+        cJSON* root = cJSON_Parse(body.c_str());
+        if (root == nullptr) {
+            display_->SetOnline(false);
+            return false;
+        }
+        display_->SetOnline(true);
+        auto* weather = cJSON_GetObjectItem(root, "weather");
+        if (cJSON_IsObject(weather)) {
+            auto* text = cJSON_GetObjectItem(weather, "text");
+            auto* temp = cJSON_GetObjectItem(weather, "temp");
+            auto* high = cJSON_GetObjectItem(weather, "high");
+            auto* low = cJSON_GetObjectItem(weather, "low");
+            char line[64];
+            if (cJSON_IsString(text) && cJSON_IsNumber(temp)) {
+                if (cJSON_IsNumber(high) && cJSON_IsNumber(low)) {
+                    snprintf(line, sizeof(line), "%s %dC %d/%dC", text->valuestring,
+                             temp->valueint, high->valueint, low->valueint);
+                } else {
+                    snprintf(line, sizeof(line), "%s %dC", text->valuestring, temp->valueint);
+                }
+                display_->SetWeather(line);
+            }
+        }
+        cJSON_Delete(root);
+        return true;
+    }
+
     static void DashboardTask(void* arg) {
         auto* board = static_cast<Yn038XiaozhiBoard*>(arg);
+        int weather_countdown_s = 5;
         for (;;) {
             board->RefreshAir();
+            if (--weather_countdown_s <= 0) {
+                const bool ok = board->RefreshWeather();
+                weather_countdown_s = ok ? (DASHBOARD_REFRESH_MS / 1000) : 15;
+            }
             vTaskDelay(pdMS_TO_TICKS(1000));
         }
     }
@@ -118,66 +192,38 @@ private:
         unsigned int attempts = 0;
         for (;;) {
             vTaskDelay(pdMS_TO_TICKS(ENVIRONMENT_PUSH_INTERVAL_MS));
-            const bool report = (attempts++ % 10) == 0;
-            auto* netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
-            esp_netif_ip_info_t info = {};
-            if (!netif || !esp_netif_is_netif_up(netif) ||
-                esp_netif_get_ip_info(netif, &info) != ESP_OK || !info.ip.addr) {
+            const bool report = (attempts++ % 12) == 0;
+            if (!IsWifiReady()) {
                 if (report) {
                     ESP_LOGW("ENVPUSH", "netif not ready");
                 }
                 continue;
             }
-            esp_ip6_addr_t addr6[3] = {};
-            const int addr_count = esp_netif_get_all_ip6(netif, addr6);
-            bool has_global6 = false;
-            for (int i = 0; i < addr_count; ++i) {
-                const uint8_t top = addr6[i].addr[0];
-                // Only a globally routable address can reach the speaker;
-                // link-local (fe80::/10) and ULA (fc00::/7) cannot.
-                if (top != 0xfe && (top & 0xfe) != 0xfc) {
-                    has_global6 = true;
-                }
-            }
-            if (report) {
-                ESP_LOGI("ENVPUSH", "ipv4=" IPSTR " ipv6_count=%d global=%d", IP2STR(&info.ip),
-                         addr_count, has_global6);
-                for (int i = 0; i < addr_count; ++i) {
-                    ESP_LOGI("ENVPUSH", "  addr6[%d]=%s", i,
-                             ip6addr_ntoa((const ip6_addr_t*)&addr6[i]));
-                }
-            }
-            board->PushEnvironmentOnce(has_global6, report);
+            board->PushEnvironmentOnce(report);
         }
     }
 
-    void PushEnvironmentOnce(bool has_ipv6, bool report) {
+    void PushEnvironmentOnce(bool report) {
         const std::string body = ht1621_sniffer_.GetReadingJson();
         const bool available = body.find("\"available\":true") != std::string::npos;
         if (!available && !report) return;
-        static const char* const kPushUrls[] = {ENVIRONMENT_PUSH_URL, ENVIRONMENT_PUSH_URL_IPV6};
-        for (const char* push_url : kPushUrls) {
-            if (!has_ipv6 && push_url == kPushUrls[0]) continue;
-            esp_http_client_config_t config = {};
-            config.url = push_url;
-            config.method = HTTP_METHOD_POST;
-            config.timeout_ms = 4000;
-            config.disable_auto_redirect = true;
-            esp_http_client_handle_t client = esp_http_client_init(&config);
-            if (client == nullptr) {
-                continue;
-            }
-            esp_http_client_set_header(client, "Content-Type", "application/json");
-            esp_http_client_set_post_field(client, body.c_str(), static_cast<int>(body.size()));
-            const esp_err_t err = esp_http_client_perform(client);
-            const int status = esp_http_client_get_status_code(client);
-            esp_http_client_cleanup(client);
-            if (report) ESP_LOGI("ENVPUSH", "frame=%s via=%s status=%d result=%s",
-                available ? "yes" : "no", push_url == kPushUrls[0] ? "IPv6" : "IPv4",
-                status, esp_err_to_name(err));
-            if (err == ESP_OK && status >= 200 && status < 300) {
-                return;
-            }
+        esp_http_client_config_t config = {};
+        config.url = ENVIRONMENT_PUSH_URL;
+        config.method = HTTP_METHOD_POST;
+        config.timeout_ms = 4000;
+        config.disable_auto_redirect = true;
+        esp_http_client_handle_t client = esp_http_client_init(&config);
+        if (client == nullptr) {
+            return;
+        }
+        esp_http_client_set_header(client, "Content-Type", "application/json");
+        esp_http_client_set_post_field(client, body.c_str(), static_cast<int>(body.size()));
+        const esp_err_t err = esp_http_client_perform(client);
+        const int status = esp_http_client_get_status_code(client);
+        esp_http_client_cleanup(client);
+        if (report || err != ESP_OK || status < 200 || status >= 300) {
+            ESP_LOGI("ENVPUSH", "frame=%s status=%d result=%s",
+                     available ? "yes" : "no", status, esp_err_to_name(err));
         }
     }
 
