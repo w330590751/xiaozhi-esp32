@@ -2,29 +2,70 @@
 
 #include <esp_log.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 
 namespace {
 constexpr const char* TAG = "DASH";
 
-constexpr uint32_t kBgHex = 0x000000;
+constexpr uint32_t kBgHex = 0x080C14;
+constexpr uint32_t kCardHex = 0x121A28;
+constexpr uint32_t kTopBarHex = 0x0E1624;
 constexpr uint32_t kAirHex = 0x9CF5D8;
 constexpr uint32_t kQaHex = 0xFFFFFF;
 constexpr uint32_t kWeatherHex = 0x8FC8FF;
 constexpr uint32_t kLinkHex = 0xFFE38A;
+constexpr uint32_t kAccentCyan = 0x5CE1E6;
+constexpr uint32_t kAccentGold = 0xFFD166;
+constexpr uint32_t kAccentGreen = 0x2EE59D;
+constexpr uint32_t kAccentRed = 0xFF6B6B;
+constexpr uint32_t kMutedHex = 0x8B9BB4;
 
 lv_obj_t* MakeLabel(lv_obj_t* parent, int x, int y, int width, uint32_t hex,
-                    lv_text_align_t align = LV_TEXT_ALIGN_LEFT) {
+                    lv_text_align_t align = LV_TEXT_ALIGN_LEFT,
+                    lv_label_long_mode_t mode = LV_LABEL_LONG_WRAP) {
     auto* label = lv_label_create(parent);
     lv_obj_set_pos(label, x, y);
     lv_obj_set_width(label, width);
-    lv_label_set_long_mode(label, LV_LABEL_LONG_WRAP);
+    lv_label_set_long_mode(label, mode);
     lv_obj_set_style_text_color(label, lv_color_hex(hex), 0);
     lv_obj_set_style_text_align(label, align, 0);
-    lv_obj_set_style_text_line_space(label, 0, 0);
+    lv_obj_set_style_text_line_space(label, 1, 0);
     lv_label_set_text(label, "");
     return label;
+}
+
+lv_obj_t* MakePageContainer(lv_obj_t* parent) {
+    auto* c = lv_obj_create(parent);
+    lv_obj_remove_style_all(c);
+    lv_obj_set_pos(c, 0, 18);
+    lv_obj_set_size(c, 128, 142);
+    lv_obj_remove_flag(c, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_remove_flag(c, LV_OBJ_FLAG_CLICKABLE);
+    return c;
+}
+
+void AnimSetHeightCb(void* obj, int32_t v) {
+    lv_obj_set_height(static_cast<lv_obj_t*>(obj), v);
+}
+
+void AnimSetSizeCenteredCb(void* obj, int32_t v) {
+    auto* o = static_cast<lv_obj_t*>(obj);
+    lv_obj_set_size(o, v, v);
+    lv_obj_align(o, LV_ALIGN_TOP_MID, 0, 8 + (34 - v) / 2);
+}
+
+void FormatMmSs(int total_s, char* out, size_t out_sz) {
+    if (total_s < 0) total_s = 0;
+    const int hrs = total_s / 3600;
+    const int mins = (total_s % 3600) / 60;
+    const int secs = total_s % 60;
+    if (hrs > 0) {
+        snprintf(out, out_sz, "%d:%02d:%02d", hrs, mins, secs);
+    } else {
+        snprintf(out, out_sz, "%02d:%02d", mins, secs);
+    }
 }
 }  // namespace
 
@@ -34,8 +75,7 @@ void DashboardDisplay::SetupUI() {
     if (ui_ready_) {
         return;
     }
-    // Own the visible background: the base display also creates an opaque
-    // theme-colored container and can reapply its theme when fonts load.
+
     auto* panel = lv_obj_create(lv_screen_active());
     lv_obj_remove_style_all(panel);
     lv_obj_set_size(panel, 128, 160);
@@ -46,21 +86,301 @@ void DashboardDisplay::SetupUI() {
     lv_obj_set_style_bg_opa(panel, LV_OPA_COVER, 0);
     lv_obj_set_style_text_color(panel, lv_color_white(), 0);
 
-    air_label_ = MakeLabel(panel, 3, 2, 96, kAirHex);
-    lv_obj_set_height(air_label_, 40);
-    link_label_ = MakeLabel(panel, 100, 2, 26, kLinkHex, LV_TEXT_ALIGN_RIGHT);
-    lv_label_set_text(link_label_, "--");
-    qa_label_ = MakeLabel(panel, 3, 44, 122, kQaHex);
-    lv_obj_set_height(qa_label_, 84);
-    weather_label_ = MakeLabel(panel, 3, 130, 122, kWeatherHex);
-    lv_obj_set_height(weather_label_, 28);
+    // --- Top bar (y=0..17) ---
+    auto* top_bar = lv_obj_create(panel);
+    lv_obj_remove_style_all(top_bar);
+    lv_obj_set_pos(top_bar, 0, 0);
+    lv_obj_set_size(top_bar, 128, 17);
+    lv_obj_set_style_bg_color(top_bar, lv_color_hex(kTopBarHex), 0);
+    lv_obj_set_style_bg_opa(top_bar, LV_OPA_COVER, 0);
 
-    // A visible placeholder means the panel works; blank output means a render fault.
-    lv_label_set_text(air_label_, "--C --%\nCO2 ----");
-    lv_label_set_text(qa_label_, "Waiting for\nthe assistant...");
-    lv_label_set_text(weather_label_, "Weather --");
+    top_title_label_ = MakeLabel(top_bar, 3, 1, 70, kAccentCyan, LV_TEXT_ALIGN_LEFT, LV_LABEL_LONG_CLIP);
+    top_dots_label_ = MakeLabel(top_bar, 72, 1, 28, kMutedHex, LV_TEXT_ALIGN_CENTER, LV_LABEL_LONG_CLIP);
+    link_label_ = MakeLabel(top_bar, 100, 1, 25, kLinkHex, LV_TEXT_ALIGN_RIGHT, LV_LABEL_LONG_CLIP);
+
+    // --- Page 0: Home ---
+    page_home_ = MakePageContainer(panel);
+    air_label_ = MakeLabel(page_home_, 3, 2, 122, kAirHex);
+    lv_obj_set_height(air_label_, 36);
+    qa_label_ = MakeLabel(page_home_, 3, 40, 122, kQaHex);
+    lv_obj_set_height(qa_label_, 72);
+    weather_label_ = MakeLabel(page_home_, 3, 114, 122, kWeatherHex);
+    lv_obj_set_height(weather_label_, 26);
+
+    // --- Page 1: Music & Lyrics ---
+    page_music_ = MakePageContainer(panel);
+    music_title_label_ = MakeLabel(page_music_, 4, 2, 120, kQaHex, LV_TEXT_ALIGN_LEFT,
+                                   LV_LABEL_LONG_SCROLL_CIRCULAR);
+    music_artist_label_ = MakeLabel(page_music_, 4, 20, 86, kAccentCyan, LV_TEXT_ALIGN_LEFT,
+                                    LV_LABEL_LONG_CLIP);
+    music_vol_label_ = MakeLabel(page_music_, 90, 20, 34, kAccentGold, LV_TEXT_ALIGN_RIGHT,
+                                 LV_LABEL_LONG_CLIP);
+
+    // 5-bar animated equalizer
+    auto* eq_box = lv_obj_create(page_music_);
+    lv_obj_remove_style_all(eq_box);
+    lv_obj_set_pos(eq_box, 4, 38);
+    lv_obj_set_size(eq_box, 120, 18);
+    for (int i = 0; i < 5; ++i) {
+        auto* bar = lv_obj_create(eq_box);
+        lv_obj_remove_style_all(bar);
+        lv_obj_set_size(bar, 10, 4);
+        lv_obj_set_style_radius(bar, 2, 0);
+        lv_obj_set_style_bg_color(bar, lv_color_hex(i % 2 == 0 ? kAccentGreen : kAccentCyan), 0);
+        lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, 0);
+        lv_obj_align(bar, LV_ALIGN_BOTTOM_LEFT, 14 + i * 20, 0);
+        eq_bars_[i] = bar;
+    }
+
+    // Lyrics area
+    music_lrc_label_ = MakeLabel(page_music_, 4, 60, 120, kAccentGold, LV_TEXT_ALIGN_CENTER);
+    lv_obj_set_height(music_lrc_label_, 34);
+    music_next_lrc_label_ = MakeLabel(page_music_, 4, 96, 120, kMutedHex, LV_TEXT_ALIGN_CENTER);
+    lv_obj_set_height(music_next_lrc_label_, 20);
+
+    // Progress bar & time
+    music_bar_ = lv_bar_create(page_music_);
+    lv_obj_set_pos(music_bar_, 6, 120);
+    lv_obj_set_size(music_bar_, 116, 5);
+    lv_bar_set_range(music_bar_, 0, 100);
+    lv_obj_set_style_bg_color(music_bar_, lv_color_hex(0x233044), LV_PART_MAIN);
+    lv_obj_set_style_bg_color(music_bar_, lv_color_hex(kAccentGreen), LV_PART_INDICATOR);
+    music_time_label_ = MakeLabel(page_music_, 4, 127, 120, kMutedHex, LV_TEXT_ALIGN_CENTER,
+                                  LV_LABEL_LONG_CLIP);
+
+    // --- Page 2: Timer & Alarms ---
+    page_timer_ = MakePageContainer(panel);
+    timer_name_label_ = MakeLabel(page_timer_, 4, 4, 120, kAccentGold, LV_TEXT_ALIGN_CENTER,
+                                  LV_LABEL_LONG_CLIP);
+    timer_big_label_ = MakeLabel(page_timer_, 4, 24, 120, kQaHex, LV_TEXT_ALIGN_CENTER,
+                                 LV_LABEL_LONG_CLIP);
+    timer_bar_ = lv_bar_create(page_timer_);
+    lv_obj_set_pos(timer_bar_, 10, 48);
+    lv_obj_set_size(timer_bar_, 108, 6);
+    lv_bar_set_range(timer_bar_, 0, 100);
+    lv_obj_set_style_bg_color(timer_bar_, lv_color_hex(0x233044), LV_PART_MAIN);
+    lv_obj_set_style_bg_color(timer_bar_, lv_color_hex(kAccentGold), LV_PART_INDICATOR);
+    timer_alarms_label_ = MakeLabel(page_timer_, 4, 60, 120, kWeatherHex, LV_TEXT_ALIGN_LEFT);
+    lv_obj_set_height(timer_alarms_label_, 78);
+
+    // --- Page 3: Conversation & Voice Interaction ---
+    page_chat_ = MakePageContainer(panel);
+    chat_state_label_ = MakeLabel(page_chat_, 4, 2, 76, kAccentGreen, LV_TEXT_ALIGN_LEFT,
+                                  LV_LABEL_LONG_CLIP);
+    auto* wave_box = lv_obj_create(page_chat_);
+    lv_obj_remove_style_all(wave_box);
+    lv_obj_set_pos(wave_box, 82, 2);
+    lv_obj_set_size(wave_box, 42, 16);
+    for (int i = 0; i < 4; ++i) {
+        auto* wb = lv_obj_create(wave_box);
+        lv_obj_remove_style_all(wb);
+        lv_obj_set_size(wb, 6, 4);
+        lv_obj_set_style_radius(wb, 2, 0);
+        lv_obj_set_style_bg_color(wb, lv_color_hex(kAccentGreen), 0);
+        lv_obj_set_style_bg_opa(wb, LV_OPA_COVER, 0);
+        lv_obj_align(wb, LV_ALIGN_BOTTOM_LEFT, 2 + i * 10, 0);
+        chat_wave_bars_[i] = wb;
+    }
+    chat_q_label_ = MakeLabel(page_chat_, 4, 22, 120, kAirHex);
+    lv_obj_set_height(chat_q_label_, 42);
+    chat_a_label_ = MakeLabel(page_chat_, 4, 66, 120, kQaHex);
+    lv_obj_set_height(chat_a_label_, 74);
+
+    // --- Device Control Success Animation Overlay ---
+    ctrl_overlay_ = lv_obj_create(panel);
+    lv_obj_remove_style_all(ctrl_overlay_);
+    lv_obj_set_size(ctrl_overlay_, 114, 100);
+    lv_obj_align(ctrl_overlay_, LV_ALIGN_CENTER, 0, 6);
+    lv_obj_set_style_bg_color(ctrl_overlay_, lv_color_hex(kCardHex), 0);
+    lv_obj_set_style_bg_opa(ctrl_overlay_, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(ctrl_overlay_, 10, 0);
+    lv_obj_set_style_border_width(ctrl_overlay_, 2, 0);
+    lv_obj_set_style_border_color(ctrl_overlay_, lv_color_hex(kAccentGreen), 0);
+    lv_obj_add_flag(ctrl_overlay_, LV_OBJ_FLAG_HIDDEN);
+
+    ctrl_badge_ = lv_obj_create(ctrl_overlay_);
+    lv_obj_remove_style_all(ctrl_badge_);
+    lv_obj_set_size(ctrl_badge_, 34, 34);
+    lv_obj_align(ctrl_badge_, LV_ALIGN_TOP_MID, 0, 8);
+    lv_obj_set_style_radius(ctrl_badge_, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(ctrl_badge_, lv_color_hex(kAccentGreen), 0);
+    lv_obj_set_style_bg_opa(ctrl_badge_, LV_OPA_COVER, 0);
+
+    ctrl_icon_label_ = lv_label_create(ctrl_badge_);
+    lv_obj_set_style_text_color(ctrl_icon_label_, lv_color_hex(0x08140F), 0);
+    lv_label_set_text(ctrl_icon_label_, "OK");
+    lv_obj_center(ctrl_icon_label_);
+
+    ctrl_dev_label_ = MakeLabel(ctrl_overlay_, 4, 48, 106, kQaHex, LV_TEXT_ALIGN_CENTER,
+                                LV_LABEL_LONG_CLIP);
+    ctrl_act_label_ = MakeLabel(ctrl_overlay_, 4, 68, 106, kAccentGreen, LV_TEXT_ALIGN_CENTER,
+                                LV_LABEL_LONG_CLIP);
+
     ui_ready_ = true;
-    ESP_LOGI(TAG, "dashboard UI ready");
+    RenderTopBar();
+    RenderAir();
+    RenderQa();
+    RenderMusic();
+    RenderTimer();
+    RenderVoiceState();
+    lv_label_set_text(weather_label_, weather_text_.c_str());
+    ApplyPageVisibility();
+    ESP_LOGI(TAG, "interactive multi-view dashboard UI ready");
+}
+
+void DashboardDisplay::ApplyPageVisibility() {
+    if (!ui_ready_) return;
+    auto set_vis = [](lv_obj_t* obj, bool show) {
+        if (!obj) return;
+        if (show) {
+            lv_obj_remove_flag(obj, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_add_flag(obj, LV_OBJ_FLAG_HIDDEN);
+        }
+    };
+    set_vis(page_home_, current_page_ == Page::kHome);
+    set_vis(page_music_, current_page_ == Page::kMusic);
+    set_vis(page_timer_, current_page_ == Page::kTimer);
+    set_vis(page_chat_, current_page_ == Page::kChat);
+    RenderTopBar();
+}
+
+void DashboardDisplay::RenderTopBar() {
+    if (!ui_ready_) return;
+    const char* title = "小爱屏";
+    const char* dots = "1/4";
+    switch (current_page_) {
+        case Page::kHome:
+            title = "小爱看板";
+            dots = "1/4";
+            break;
+        case Page::kMusic:
+            title = "音乐歌词";
+            dots = "2/4";
+            break;
+        case Page::kTimer:
+            title = "定时闹钟";
+            dots = "3/4";
+            break;
+        case Page::kChat:
+            title = "小爱对话";
+            dots = "4/4";
+            break;
+        default:
+            break;
+    }
+    const char* link = "--";
+    if (!ble_status_.empty()) {
+        link = ble_status_.c_str();
+    } else if (ble_connected_ && online_) {
+        link = "B+";
+    } else if (ble_connected_) {
+        link = "BT";
+    } else if (online_) {
+        link = "OK";
+    }
+    lv_label_set_text(top_title_label_, title);
+    lv_label_set_text(top_dots_label_, dots);
+    lv_label_set_text(link_label_, link);
+}
+
+void DashboardDisplay::SetPage(Page page, bool manual) {
+    if (page >= Page::kCount) page = Page::kHome;
+    current_page_ = page;
+    idle_return_s_ = (page == Page::kHome) ? 0 : (manual ? 45 : 30);
+    if (!ui_ready_) return;
+    DisplayLockGuard lock(this);
+    ApplyPageVisibility();
+}
+
+void DashboardDisplay::NextPage() {
+    uint8_t next = (static_cast<uint8_t>(current_page_) + 1) % static_cast<uint8_t>(Page::kCount);
+    SetPage(static_cast<Page>(next), true);
+}
+
+void DashboardDisplay::StartEqAnimation(bool active) {
+    if (!ui_ready_ || eq_anim_running_ == active) return;
+    eq_anim_running_ = active;
+    for (int i = 0; i < 5; ++i) {
+        if (!eq_bars_[i]) continue;
+        lv_anim_delete(eq_bars_[i], AnimSetHeightCb);
+        if (active) {
+            lv_anim_t a;
+            lv_anim_init(&a);
+            lv_anim_set_var(&a, eq_bars_[i]);
+            lv_anim_set_exec_cb(&a, AnimSetHeightCb);
+            lv_anim_set_values(&a, 3, 12 + (i % 3) * 3);
+            lv_anim_set_duration(&a, 280 + i * 75);
+            lv_anim_set_reverse_duration(&a, 260 + i * 60);
+            lv_anim_set_repeat_count(&a, LV_ANIM_REPEAT_INFINITE);
+            lv_anim_start(&a);
+        } else {
+            lv_obj_set_height(eq_bars_[i], 4);
+        }
+    }
+}
+
+void DashboardDisplay::StartVoiceAnimation(bool active) {
+    if (!ui_ready_ || voice_anim_running_ == active) return;
+    voice_anim_running_ = active;
+    for (int i = 0; i < 4; ++i) {
+        if (!chat_wave_bars_[i]) continue;
+        lv_anim_delete(chat_wave_bars_[i], AnimSetHeightCb);
+        if (active) {
+            lv_anim_t a;
+            lv_anim_init(&a);
+            lv_anim_set_var(&a, chat_wave_bars_[i]);
+            lv_anim_set_exec_cb(&a, AnimSetHeightCb);
+            lv_anim_set_values(&a, 3, 14);
+            lv_anim_set_duration(&a, 220 + i * 65);
+            lv_anim_set_reverse_duration(&a, 220 + i * 65);
+            lv_anim_set_repeat_count(&a, LV_ANIM_REPEAT_INFINITE);
+            lv_anim_start(&a);
+        } else {
+            lv_obj_set_height(chat_wave_bars_[i], 4);
+        }
+    }
+}
+
+void DashboardDisplay::HideControlOverlay() {
+    if (!ui_ready_ || !ctrl_overlay_) return;
+    lv_anim_delete(ctrl_badge_, AnimSetSizeCenteredCb);
+    lv_obj_add_flag(ctrl_overlay_, LV_OBJ_FLAG_HIDDEN);
+}
+
+void DashboardDisplay::Tick1s() {
+    if (!ui_ready_) return;
+    DisplayLockGuard lock(this);
+
+    if (ctrl_hide_countdown_s_ > 0) {
+        if (--ctrl_hide_countdown_s_ == 0) {
+            HideControlOverlay();
+        }
+    }
+
+    if (music_playing_ && music_dur_s_ > 0 && music_pos_s_ < music_dur_s_) {
+        ++music_pos_s_;
+        if (current_page_ == Page::kMusic) {
+            RenderMusic();
+        }
+    }
+
+    if (timer_rem_s_ > 0) {
+        --timer_rem_s_;
+        if (current_page_ == Page::kTimer) {
+            RenderTimer();
+        }
+    }
+
+    if (idle_return_s_ > 0) {
+        // Keep Music page up while playing, and Timer page up during final 60s
+        const bool hold_music = (current_page_ == Page::kMusic && music_playing_);
+        const bool hold_timer = (current_page_ == Page::kTimer && timer_rem_s_ > 0 && timer_rem_s_ <= 60);
+        if (!hold_music && !hold_timer && --idle_return_s_ == 0) {
+            current_page_ = Page::kHome;
+            ApplyPageVisibility();
+        }
+    }
 }
 
 void DashboardDisplay::SetChatMessage(const char* role, const char* content) {
@@ -78,9 +398,9 @@ void DashboardDisplay::SetChatMessage(const char* role, const char* content) {
 
 void DashboardDisplay::RenderAir() {
     if (!ui_ready_) return;
-    char temp_buf[8] = "--C";
+    char temp_buf[12] = "--C";
     if (air_valid_) snprintf(temp_buf, sizeof(temp_buf), "%.0fC", temp_);
-    char hum_buf[16] = "--";
+    char hum_buf[16] = "--%";
     if (humidity_ >= 0) snprintf(hum_buf, sizeof(hum_buf), "%d%%", humidity_);
     char co2_buf[16] = "----";
     if (co2_ >= 0) snprintf(co2_buf, sizeof(co2_buf), "%d", co2_);
@@ -100,10 +420,92 @@ void DashboardDisplay::RenderQa() {
         text += "A " + answer_;
     }
     if (text.empty()) {
-        text = "Waiting for\nthe assistant...";
+        text = "等待小爱互动...";
     }
     DisplayLockGuard lock(this);
     lv_label_set_text(qa_label_, text.c_str());
+    lv_label_set_text(chat_q_label_, question_.empty() ? "问: --" : ("问: " + question_).c_str());
+    lv_label_set_text(chat_a_label_, answer_.empty() ? "答: 等待回复..." : ("答: " + answer_).c_str());
+}
+
+void DashboardDisplay::RenderMusic() {
+    if (!ui_ready_) return;
+    lv_label_set_text(music_title_label_,
+                      music_title_.empty() ? "未在播放音乐" : music_title_.c_str());
+    lv_label_set_text(music_artist_label_,
+                      music_artist_.empty() ? (music_playing_ ? "小爱音乐" : "--") : music_artist_.c_str());
+    char vol_buf[16] = "";
+    if (music_vol_ >= 0) {
+        snprintf(vol_buf, sizeof(vol_buf), "V%d", music_vol_);
+    }
+    lv_label_set_text(music_vol_label_, vol_buf);
+
+    lv_label_set_text(music_lrc_label_,
+                      music_lyric_.empty() ? (music_playing_ ? "♪ 正在播放..." : "按BOOT键切换页面")
+                                           : music_lyric_.c_str());
+    lv_label_set_text(music_next_lrc_label_, music_next_lyric_.c_str());
+
+    int pct = 0;
+    if (music_dur_s_ > 0) {
+        pct = std::clamp((music_pos_s_ * 100) / music_dur_s_, 0, 100);
+    }
+    lv_bar_set_value(music_bar_, pct, LV_ANIM_OFF);
+
+    char pbuf[16], dbuf[16], tbuf[40];
+    FormatMmSs(music_pos_s_, pbuf, sizeof(pbuf));
+    FormatMmSs(music_dur_s_, dbuf, sizeof(dbuf));
+    if (music_dur_s_ > 0) {
+        snprintf(tbuf, sizeof(tbuf), "%s / %s", pbuf, dbuf);
+    } else {
+        snprintf(tbuf, sizeof(tbuf), "%s", music_playing_ ? "播放中" : "已暂停");
+    }
+    lv_label_set_text(music_time_label_, tbuf);
+    StartEqAnimation(music_playing_);
+}
+
+void DashboardDisplay::RenderTimer() {
+    if (!ui_ready_) return;
+    if (timer_rem_s_ > 0) {
+        lv_label_set_text(timer_name_label_,
+                          timer_name_.empty() ? "倒计时" : timer_name_.c_str());
+        char tbuf[24];
+        FormatMmSs(timer_rem_s_, tbuf, sizeof(tbuf));
+        lv_label_set_text(timer_big_label_, tbuf);
+        int pct = 100;
+        if (timer_total_s_ > 0) {
+            pct = std::clamp((timer_rem_s_ * 100) / timer_total_s_, 0, 100);
+        }
+        lv_bar_set_value(timer_bar_, pct, LV_ANIM_OFF);
+    } else {
+        lv_label_set_text(timer_name_label_, "定时与闹钟");
+        lv_label_set_text(timer_big_label_, "--:--");
+        lv_bar_set_value(timer_bar_, 0, LV_ANIM_OFF);
+    }
+    lv_label_set_text(timer_alarms_label_,
+                      timer_alarms_.empty() ? "暂无闹钟或提醒" : timer_alarms_.c_str());
+}
+
+void DashboardDisplay::RenderVoiceState() {
+    if (!ui_ready_) return;
+    bool active = false;
+    const char* txt = "待机中";
+    uint32_t col = kMutedHex;
+    if (voice_state_ == "listen") {
+        txt = "聆听中...";
+        col = kAccentGreen;
+        active = true;
+    } else if (voice_state_ == "think") {
+        txt = "思考中...";
+        col = kAccentGold;
+        active = true;
+    } else if (voice_state_ == "speak") {
+        txt = "回复中...";
+        col = kAccentCyan;
+        active = true;
+    }
+    lv_obj_set_style_text_color(chat_state_label_, lv_color_hex(col), 0);
+    lv_label_set_text(chat_state_label_, txt);
+    StartVoiceAnimation(active);
 }
 
 void DashboardDisplay::UpdateAir(bool valid, float celsius, int humidity, int co2, float hcho,
@@ -118,36 +520,26 @@ void DashboardDisplay::UpdateAir(bool valid, float celsius, int humidity, int co
 }
 
 void DashboardDisplay::SetWeather(const std::string& line) {
+    weather_text_ = line;
     if (!ui_ready_) return;
     DisplayLockGuard lock(this);
-    lv_label_set_text(weather_label_, line.c_str());
+    lv_label_set_text(weather_label_, weather_text_.c_str());
 }
 
 void DashboardDisplay::SetQa(const std::string& question, const std::string& answer) {
     question_ = question;
     answer_ = answer;
     RenderQa();
-}
-
-void DashboardDisplay::RenderLink() {
-    if (!ui_ready_) return;
-    const char* text = "--";
-    if (!ble_status_.empty()) {
-        text = ble_status_.c_str();
-    } else if (ble_connected_ && online_) {
-        text = "B+";
-    } else if (ble_connected_) {
-        text = "BT";
-    } else if (online_) {
-        text = "OK";
+    if (!question_.empty() || !answer_.empty()) {
+        SetPage(Page::kChat, false);
     }
-    DisplayLockGuard lock(this);
-    lv_label_set_text(link_label_, text);
 }
 
 void DashboardDisplay::SetOnline(bool online) {
     online_ = online;
-    RenderLink();
+    if (!ui_ready_) return;
+    DisplayLockGuard lock(this);
+    RenderTopBar();
 }
 
 void DashboardDisplay::SetBleConnected(bool connected) {
@@ -155,10 +547,106 @@ void DashboardDisplay::SetBleConnected(bool connected) {
     if (!connected) {
         ble_status_.clear();
     }
-    RenderLink();
+    if (!ui_ready_) return;
+    DisplayLockGuard lock(this);
+    RenderTopBar();
 }
 
 void DashboardDisplay::SetBleStatus(const std::string& status) {
     ble_status_ = status;
-    RenderLink();
+    if (!ui_ready_) return;
+    DisplayLockGuard lock(this);
+    RenderTopBar();
+}
+
+void DashboardDisplay::SetMusic(bool playing, const std::string& title, const std::string& artist,
+                                int pos_s, int dur_s, int vol, const std::string& lyric,
+                                const std::string& next_lyric) {
+    music_playing_ = playing;
+    if (!title.empty()) music_title_ = title;
+    if (!artist.empty()) music_artist_ = artist;
+    if (pos_s >= 0) music_pos_s_ = pos_s;
+    if (dur_s >= 0) music_dur_s_ = dur_s;
+    if (vol >= 0) music_vol_ = vol;
+    if (!lyric.empty() || !playing) music_lyric_ = lyric;
+    if (!next_lyric.empty() || !playing) music_next_lyric_ = next_lyric;
+
+    if (!ui_ready_) return;
+    {
+        DisplayLockGuard lock(this);
+        RenderMusic();
+        if (playing && !music_title_.empty()) {
+            std::string mini = "♪ " + music_title_;
+            lv_label_set_text(weather_label_, mini.c_str());
+        } else if (!playing) {
+            lv_label_set_text(weather_label_, weather_text_.c_str());
+        }
+    }
+    if (playing) {
+        SetPage(Page::kMusic, false);
+    }
+}
+
+void DashboardDisplay::SetLyric(const std::string& lyric, const std::string& next_lyric, int pos_s) {
+    music_lyric_ = lyric;
+    music_next_lyric_ = next_lyric;
+    if (pos_s >= 0) music_pos_s_ = pos_s;
+    if (!ui_ready_) return;
+    DisplayLockGuard lock(this);
+    RenderMusic();
+}
+
+void DashboardDisplay::SetTimer(const std::string& name, int rem_s, int total_s,
+                                const std::string& alarms_text) {
+    timer_name_ = name;
+    timer_rem_s_ = rem_s;
+    timer_total_s_ = (total_s > 0) ? total_s : std::max(rem_s, 1);
+    timer_alarms_ = alarms_text;
+    if (!ui_ready_) return;
+    {
+        DisplayLockGuard lock(this);
+        RenderTimer();
+    }
+    if (rem_s > 0) {
+        SetPage(Page::kTimer, false);
+    }
+}
+
+void DashboardDisplay::ShowDeviceControl(bool ok, const std::string& device,
+                                         const std::string& action) {
+    if (!ui_ready_) return;
+    DisplayLockGuard lock(this);
+    const uint32_t col = ok ? kAccentGreen : kAccentRed;
+    lv_obj_set_style_border_color(ctrl_overlay_, lv_color_hex(col), 0);
+    lv_obj_set_style_bg_color(ctrl_badge_, lv_color_hex(col), 0);
+    lv_obj_set_style_text_color(ctrl_act_label_, lv_color_hex(col), 0);
+    lv_label_set_text(ctrl_icon_label_, ok ? "✓" : "!");
+    lv_label_set_text(ctrl_dev_label_, device.empty() ? "智能设备" : device.c_str());
+    lv_label_set_text(ctrl_act_label_, action.empty() ? (ok ? "控制成功" : "控制失败") : action.c_str());
+    lv_obj_remove_flag(ctrl_overlay_, LV_OBJ_FLAG_HIDDEN);
+
+    // Bounce-in circle animation
+    lv_anim_delete(ctrl_badge_, AnimSetSizeCenteredCb);
+    lv_anim_t a;
+    lv_anim_init(&a);
+    lv_anim_set_var(&a, ctrl_badge_);
+    lv_anim_set_exec_cb(&a, AnimSetSizeCenteredCb);
+    lv_anim_set_values(&a, 14, 34);
+    lv_anim_set_duration(&a, 320);
+    lv_anim_set_path_cb(&a, lv_anim_path_overshoot);
+    lv_anim_start(&a);
+
+    ctrl_hide_countdown_s_ = 4;
+}
+
+void DashboardDisplay::SetVoiceState(const std::string& state) {
+    voice_state_ = state;
+    if (!ui_ready_) return;
+    {
+        DisplayLockGuard lock(this);
+        RenderVoiceState();
+    }
+    if (state == "listen" || state == "think" || state == "speak") {
+        SetPage(Page::kChat, false);
+    }
 }

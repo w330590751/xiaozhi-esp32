@@ -75,6 +75,12 @@ private:
                 EnterWifiConfigMode();
                 return;
             }
+#ifdef CONFIG_YN038_TFT_DISPLAY
+            if (display_) {
+                display_->NextPage();
+                return;
+            }
+#endif
             app.ToggleChatState();
         });
     }
@@ -161,6 +167,9 @@ private:
         int weather_countdown_s = 5;
         for (;;) {
             board->RefreshAir();
+            if (board->display_) {
+                board->display_->Tick1s();
+            }
             if (--weather_countdown_s <= 0) {
                 const bool ok = board->RefreshWeather();
                 weather_countdown_s = ok ? (DASHBOARD_REFRESH_MS / 1000) : 15;
@@ -185,12 +194,41 @@ private:
         cJSON* root = cJSON_Parse(payload.c_str());
         if (root == nullptr) return;
 
-        auto* q = cJSON_GetObjectItem(root, "q");
-        auto* a = cJSON_GetObjectItem(root, "a");
-        if (cJSON_IsString(q) || cJSON_IsString(a)) {
-            std::string q_str = cJSON_IsString(q) ? q->valuestring : "";
-            std::string a_str = cJSON_IsString(a) ? a->valuestring : "";
-            display_->SetQa(q_str, a_str);
+        auto get_str = [root](const char* key) -> std::string {
+            auto* item = cJSON_GetObjectItem(root, key);
+            return cJSON_IsString(item) ? item->valuestring : "";
+        };
+        auto get_int = [root](const char* key, int fallback) -> int {
+            auto* item = cJSON_GetObjectItem(root, key);
+            return cJSON_IsNumber(item) ? item->valueint : fallback;
+        };
+
+        const std::string type = get_str("t");
+        if (type == "music") {
+            const bool playing = get_int("st", 0) == 1;
+            display_->SetMusic(playing, get_str("title"), get_str("artist"),
+                               get_int("pos", -1), get_int("dur", -1), get_int("vol", -1),
+                               get_str("lrc"), get_str("next"));
+        } else if (type == "lrc") {
+            display_->SetLyric(get_str("lrc"), get_str("next"), get_int("pos", -1));
+        } else if (type == "timer") {
+            display_->SetTimer(get_str("name"), get_int("rem", 0), get_int("tot", 0),
+                               get_str("alarms"));
+        } else if (type == "ctrl") {
+            display_->ShowDeviceControl(get_int("ok", 1) != 0, get_str("dev"), get_str("act"));
+        } else if (type == "state") {
+            display_->SetVoiceState(get_str("st"));
+        } else if (type == "page") {
+            const int idx = get_int("p", 0);
+            if (idx >= 0 && idx < static_cast<int>(DashboardDisplay::Page::kCount)) {
+                display_->SetPage(static_cast<DashboardDisplay::Page>(idx), true);
+            }
+        } else {
+            auto* q = cJSON_GetObjectItem(root, "q");
+            auto* a = cJSON_GetObjectItem(root, "a");
+            if (cJSON_IsString(q) || cJSON_IsString(a)) {
+                display_->SetQa(get_str("q"), get_str("a"));
+            }
         }
 
         auto* w = cJSON_GetObjectItem(root, "w");
