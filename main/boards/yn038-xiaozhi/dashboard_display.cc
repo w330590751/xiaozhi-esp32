@@ -129,9 +129,36 @@ void DashboardDisplay::SetQa(const std::string& question, const std::string& ans
     RenderQa();
 }
 
+void DashboardDisplay::RenderLink() {
+    if (!ui_ready_) return;
+    const char* text = "--";
+    if (!ble_status_.empty()) {
+        text = ble_status_.c_str();
+    } else if (ble_connected_ && online_) {
+        text = "B+";
+    } else if (ble_connected_) {
+        text = "BT";
+    } else if (online_) {
+        text = "OK";
+    }
+    DisplayLockGuard lock(this);
+    lv_label_set_text(link_label_, text);
+}
+
 void DashboardDisplay::SetOnline(bool online) {
     online_ = online;
-    if (!ui_ready_) return;
-    DisplayLockGuard lock(this);
-    lv_label_set_text(link_label_, online_ ? "OK" : "--");
+    RenderLink();
+}
+
+void DashboardDisplay::SetBleConnected(bool connected) {
+    ble_connected_ = connected;
+    if (!connected) {
+        ble_status_.clear();
+    }
+    RenderLink();
+}
+
+void DashboardDisplay::SetBleStatus(const std::string& status) {
+    ble_status_ = status;
+    RenderLink();
 }

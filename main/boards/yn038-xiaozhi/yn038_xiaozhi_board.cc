@@ -9,10 +9,12 @@
 #include <lwip/ip6_addr.h>
 
 #ifdef CONFIG_YN038_TFT_DISPLAY
+#include "ble_screen_server.h"
 #include "dashboard_display.h"
 #include "display/lcd_display.h"
 #include "st7735s_panel.h"
 #include <driver/spi_common.h>
+#include <esp_timer.h>
 #endif
 
 #include <esp_http_client.h>
@@ -25,6 +27,8 @@ class Yn038XiaozhiBoard : public WifiBoard {
 private:
 #ifdef CONFIG_YN038_TFT_DISPLAY
     DashboardDisplay* display_ = nullptr;
+    BleScreenServer ble_screen_server_;
+    int64_t ble_bottom_until_us_ = 0;
 
     void InitializeDisplay() {
         spi_bus_config_t bus = {};
@@ -143,7 +147,9 @@ private:
                 } else {
                     snprintf(line, sizeof(line), "%s %dC", text->valuestring, temp->valueint);
                 }
-                display_->SetWeather(line);
+                if (esp_timer_get_time() >= ble_bottom_until_us_) {
+                    display_->SetWeather(line);
+                }
             }
         }
         cJSON_Delete(root);
@@ -161,6 +167,48 @@ private:
             }
             vTaskDelay(pdMS_TO_TICKS(1000));
         }
+    }
+
+    void StartBleScreen() {
+        ble_screen_server_.Start(
+            [this](const std::string& payload) { HandleBleMessage(payload); },
+            [this](bool connected) {
+                if (display_) {
+                    display_->SetBleConnected(connected);
+                }
+            },
+            [this]() -> std::string { return ht1621_sniffer_.GetReadingJson(); });
+    }
+
+    void HandleBleMessage(const std::string& payload) {
+        if (!display_) return;
+        cJSON* root = cJSON_Parse(payload.c_str());
+        if (root == nullptr) return;
+
+        auto* q = cJSON_GetObjectItem(root, "q");
+        auto* a = cJSON_GetObjectItem(root, "a");
+        if (cJSON_IsString(q) || cJSON_IsString(a)) {
+            std::string q_str = cJSON_IsString(q) ? q->valuestring : "";
+            std::string a_str = cJSON_IsString(a) ? a->valuestring : "";
+            display_->SetQa(q_str, a_str);
+        }
+
+        auto* w = cJSON_GetObjectItem(root, "w");
+        if (cJSON_IsString(w)) {
+            if (w->valuestring[0] == '\0') {
+                ble_bottom_until_us_ = 0;
+            } else {
+                ble_bottom_until_us_ = esp_timer_get_time() + 120LL * 1000 * 1000;
+                display_->SetWeather(w->valuestring);
+            }
+        }
+
+        auto* s = cJSON_GetObjectItem(root, "s");
+        if (cJSON_IsString(s)) {
+            display_->SetBleStatus(s->valuestring);
+        }
+
+        cJSON_Delete(root);
     }
 
     void RefreshAir() {
@@ -254,6 +302,7 @@ public:
         ht1621_sniffer_.Start();
 #ifdef CONFIG_YN038_TFT_DISPLAY
         StartDashboard();
+        StartBleScreen();
 #endif
         InitializeEnvironmentTool();
 #if ENVIRONMENT_PUSH_ENABLED

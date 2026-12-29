@@ -15,6 +15,8 @@ public:
     void SetWeather(const std::string& line);
     void SetQa(const std::string& question, const std::string& answer);
     void SetOnline(bool online);
+    void SetBleConnected(bool connected);
+    void SetBleStatus(const std::string& status);
 
     void SetChatMessage(const char* role, const char* content) override;
 
@@ -24,6 +26,7 @@ protected:
 private:
     void RenderAir();
     void RenderQa();
+    void RenderLink();
 
     lv_obj_t* air_label_ = nullptr;
     lv_obj_t* qa_label_ = nullptr;
@@ -39,5 +42,7 @@ private:
     float tvoc_ = -1;
     std::string question_;
     std::string answer_;
+    std::string ble_status_;
     bool online_ = false;
+    bool ble_connected_ = false;
 };
