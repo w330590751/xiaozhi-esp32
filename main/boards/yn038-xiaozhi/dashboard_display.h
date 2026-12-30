@@ -2,17 +2,21 @@
 
 #include "display/lcd_display.h"
 
+#include <array>
 #include <cstdint>
+#include <mutex>
 #include <string>
 
 // 1.8" 128x160 ST7735S interactive XiaoAi companion display:
 // Page 0: Home (air quality + latest Q&A + weather / now-playing)
-// Page 1: Music (title, artist, animated equalizer, lyrics, progress bar)
+// Page 1: Music (title, artist, lyrics, progress bar + bottom 16-band real spectrum)
 // Page 2: Timer & Alarms (live countdown + upcoming alarms)
-// Page 3: Conversation (voice state animation + full Q&A)
+// Page 3: Conversation (voice state + Q&A + bottom 16-band real spectrum)
 // Overlay: Animated popup card on smart-home device control success/failure.
 class DashboardDisplay : public SpiLcdDisplay {
 public:
+    static constexpr int kSpectrumBands = 16;
+
     enum class Page : uint8_t {
         kHome = 0,
         kMusic = 1,
@@ -41,7 +45,10 @@ public:
     void ShowDeviceControl(bool ok, const std::string& device, const std::string& action);
     void SetVoiceState(const std::string& state);
 
-    // Interactive navigation & 1-second local tick (countdown, song progress, overlay timeout)
+    // Real-time 16-band acoustic spectrum input (each band 0..100), safe to call from audio task
+    void PushSpectrum(const uint8_t levels[kSpectrumBands]);
+
+    // Interactive navigation & 1-second local tick
     void NextPage();
     void SetPage(Page page, bool manual = false);
     void Tick1s();
@@ -52,15 +59,16 @@ protected:
     void SetupUI() override;
 
 private:
+    static void SpectrumTimerCb(lv_timer_t* timer);
+
     void RenderTopBar();
     void RenderAir();
     void RenderQa();
     void RenderMusic();
     void RenderTimer();
     void RenderVoiceState();
+    void RenderSpectrumFrame();
     void ApplyPageVisibility();
-    void StartEqAnimation(bool active);
-    void StartVoiceAnimation(bool active);
     void HideControlOverlay();
 
     // Top bar
@@ -73,6 +81,12 @@ private:
     lv_obj_t* page_music_ = nullptr;
     lv_obj_t* page_timer_ = nullptr;
     lv_obj_t* page_chat_ = nullptr;
+
+    // Shared bottom 16-band real-time spectrum dock (y=126..158, shown on Music & Chat pages)
+    lv_obj_t* spectrum_dock_ = nullptr;
+    lv_obj_t* spec_bars_[kSpectrumBands] = {};
+    lv_obj_t* spec_peaks_[kSpectrumBands] = {};
+    lv_timer_t* spec_timer_ = nullptr;
 
     // Home widgets
     lv_obj_t* air_label_ = nullptr;
@@ -87,7 +101,6 @@ private:
     lv_obj_t* music_next_lrc_label_ = nullptr;
     lv_obj_t* music_bar_ = nullptr;
     lv_obj_t* music_time_label_ = nullptr;
-    lv_obj_t* eq_bars_[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
 
     // Timer widgets
     lv_obj_t* timer_name_label_ = nullptr;
@@ -97,7 +110,6 @@ private:
 
     // Chat widgets
     lv_obj_t* chat_state_label_ = nullptr;
-    lv_obj_t* chat_wave_bars_[4] = {nullptr, nullptr, nullptr, nullptr};
     lv_obj_t* chat_q_label_ = nullptr;
     lv_obj_t* chat_a_label_ = nullptr;
 
@@ -111,6 +123,13 @@ private:
     bool ui_ready_ = false;
     Page current_page_ = Page::kHome;
     int idle_return_s_ = 0;
+
+    // Real-time spectrum state
+    std::mutex spec_mutex_;
+    std::array<uint8_t, kSpectrumBands> spec_target_{};
+    std::array<float, kSpectrumBands> spec_curr_{};
+    std::array<float, kSpectrumBands> spec_peak_{};
+    std::array<uint8_t, kSpectrumBands> spec_peak_hold_{};
 
     // Air state
     bool air_valid_ = false;
@@ -137,7 +156,6 @@ private:
     int music_pos_s_ = 0;
     int music_dur_s_ = 0;
     int music_vol_ = -1;
-    bool eq_anim_running_ = false;
 
     // Timer state
     std::string timer_name_;
@@ -147,6 +165,5 @@ private:
 
     // Voice & control overlay state
     std::string voice_state_ = "idle";
-    bool voice_anim_running_ = false;
     int ctrl_hide_countdown_s_ = 0;
 };

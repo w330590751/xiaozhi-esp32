@@ -3,6 +3,7 @@
 #include <esp_log.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 
@@ -22,6 +23,27 @@ constexpr uint32_t kAccentGreen = 0x2EE59D;
 constexpr uint32_t kAccentRed = 0xFF6B6B;
 constexpr uint32_t kMutedHex = 0x8B9BB4;
 
+// Bottom 16-band spectrum geometry (128x32 dock at y=128..159)
+constexpr int kSpecDockY = 128;
+constexpr int kSpecDockH = 32;
+constexpr int kSpecMaxBarH = 26;
+constexpr int kSpecBarW = 5;
+constexpr int kSpecStepX = 7;   // 16 * 7 - 2 = 110 px centered on 128 px
+constexpr int kSpecStartX = 9;
+constexpr int kSpecBaseY = 29;  // Bottom baseline inside dock
+
+// 8-level color palette by bar intensity (detailed multi-grade LED feel)
+uint32_t SpectrumLevelColor(float level_pct) {
+    if (level_pct >= 88.0f) return 0xFF3B6B;  // Peak crimson-magenta
+    if (level_pct >= 74.0f) return 0xFF6B4A;  // Hot coral-orange
+    if (level_pct >= 60.0f) return 0xFFA93A;  // Warm amber
+    if (level_pct >= 46.0f) return 0xFFD166;  // Bright gold
+    if (level_pct >= 32.0f) return 0x7AE582;  // Fresh lime-green
+    if (level_pct >= 20.0f) return 0x2EE59D;  // Emerald
+    if (level_pct >= 10.0f) return 0x38BDF8;  // Sky cyan
+    return 0x1E6091;                          // Deep idle blue
+}
+
 lv_obj_t* MakeLabel(lv_obj_t* parent, int x, int y, int width, uint32_t hex,
                     lv_text_align_t align = LV_TEXT_ALIGN_LEFT,
                     lv_label_long_mode_t mode = LV_LABEL_LONG_WRAP) {
@@ -36,18 +58,14 @@ lv_obj_t* MakeLabel(lv_obj_t* parent, int x, int y, int width, uint32_t hex,
     return label;
 }
 
-lv_obj_t* MakePageContainer(lv_obj_t* parent) {
+lv_obj_t* MakePageContainer(lv_obj_t* parent, int height = 142) {
     auto* c = lv_obj_create(parent);
     lv_obj_remove_style_all(c);
     lv_obj_set_pos(c, 0, 18);
-    lv_obj_set_size(c, 128, 142);
+    lv_obj_set_size(c, 128, height);
     lv_obj_remove_flag(c, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_remove_flag(c, LV_OBJ_FLAG_CLICKABLE);
     return c;
-}
-
-void AnimSetHeightCb(void* obj, int32_t v) {
-    lv_obj_set_height(static_cast<lv_obj_t*>(obj), v);
 }
 
 void AnimSetSizeCenteredCb(void* obj, int32_t v) {
@@ -99,7 +117,7 @@ void DashboardDisplay::SetupUI() {
     link_label_ = MakeLabel(top_bar, 100, 1, 25, kLinkHex, LV_TEXT_ALIGN_RIGHT, LV_LABEL_LONG_CLIP);
 
     // --- Page 0: Home ---
-    page_home_ = MakePageContainer(panel);
+    page_home_ = MakePageContainer(panel, 142);
     air_label_ = MakeLabel(page_home_, 3, 2, 122, kAirHex);
     lv_obj_set_height(air_label_, 36);
     qa_label_ = MakeLabel(page_home_, 3, 40, 122, kQaHex);
@@ -107,49 +125,31 @@ void DashboardDisplay::SetupUI() {
     weather_label_ = MakeLabel(page_home_, 3, 114, 122, kWeatherHex);
     lv_obj_set_height(weather_label_, 26);
 
-    // --- Page 1: Music & Lyrics ---
-    page_music_ = MakePageContainer(panel);
-    music_title_label_ = MakeLabel(page_music_, 4, 2, 120, kQaHex, LV_TEXT_ALIGN_LEFT,
+    // --- Page 1: Music & Lyrics (y=18..127; bottom y=128..159 is the 16-band spectrum dock) ---
+    page_music_ = MakePageContainer(panel, 110);
+    music_title_label_ = MakeLabel(page_music_, 4, 1, 120, kQaHex, LV_TEXT_ALIGN_LEFT,
                                    LV_LABEL_LONG_SCROLL_CIRCULAR);
-    music_artist_label_ = MakeLabel(page_music_, 4, 20, 86, kAccentCyan, LV_TEXT_ALIGN_LEFT,
+    music_artist_label_ = MakeLabel(page_music_, 4, 18, 86, kAccentCyan, LV_TEXT_ALIGN_LEFT,
                                     LV_LABEL_LONG_CLIP);
-    music_vol_label_ = MakeLabel(page_music_, 90, 20, 34, kAccentGold, LV_TEXT_ALIGN_RIGHT,
+    music_vol_label_ = MakeLabel(page_music_, 90, 18, 34, kAccentGold, LV_TEXT_ALIGN_RIGHT,
                                  LV_LABEL_LONG_CLIP);
 
-    // 5-bar animated equalizer
-    auto* eq_box = lv_obj_create(page_music_);
-    lv_obj_remove_style_all(eq_box);
-    lv_obj_set_pos(eq_box, 4, 38);
-    lv_obj_set_size(eq_box, 120, 18);
-    for (int i = 0; i < 5; ++i) {
-        auto* bar = lv_obj_create(eq_box);
-        lv_obj_remove_style_all(bar);
-        lv_obj_set_size(bar, 10, 4);
-        lv_obj_set_style_radius(bar, 2, 0);
-        lv_obj_set_style_bg_color(bar, lv_color_hex(i % 2 == 0 ? kAccentGreen : kAccentCyan), 0);
-        lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, 0);
-        lv_obj_align(bar, LV_ALIGN_BOTTOM_LEFT, 14 + i * 20, 0);
-        eq_bars_[i] = bar;
-    }
-
-    // Lyrics area
-    music_lrc_label_ = MakeLabel(page_music_, 4, 60, 120, kAccentGold, LV_TEXT_ALIGN_CENTER);
+    music_lrc_label_ = MakeLabel(page_music_, 4, 36, 120, kAccentGold, LV_TEXT_ALIGN_CENTER);
     lv_obj_set_height(music_lrc_label_, 34);
-    music_next_lrc_label_ = MakeLabel(page_music_, 4, 96, 120, kMutedHex, LV_TEXT_ALIGN_CENTER);
-    lv_obj_set_height(music_next_lrc_label_, 20);
+    music_next_lrc_label_ = MakeLabel(page_music_, 4, 71, 120, kMutedHex, LV_TEXT_ALIGN_CENTER);
+    lv_obj_set_height(music_next_lrc_label_, 18);
 
-    // Progress bar & time
     music_bar_ = lv_bar_create(page_music_);
-    lv_obj_set_pos(music_bar_, 6, 120);
-    lv_obj_set_size(music_bar_, 116, 5);
+    lv_obj_set_pos(music_bar_, 6, 92);
+    lv_obj_set_size(music_bar_, 116, 4);
     lv_bar_set_range(music_bar_, 0, 100);
     lv_obj_set_style_bg_color(music_bar_, lv_color_hex(0x233044), LV_PART_MAIN);
     lv_obj_set_style_bg_color(music_bar_, lv_color_hex(kAccentGreen), LV_PART_INDICATOR);
-    music_time_label_ = MakeLabel(page_music_, 4, 127, 120, kMutedHex, LV_TEXT_ALIGN_CENTER,
+    music_time_label_ = MakeLabel(page_music_, 4, 97, 120, kMutedHex, LV_TEXT_ALIGN_CENTER,
                                   LV_LABEL_LONG_CLIP);
 
     // --- Page 2: Timer & Alarms ---
-    page_timer_ = MakePageContainer(panel);
+    page_timer_ = MakePageContainer(panel, 142);
     timer_name_label_ = MakeLabel(page_timer_, 4, 4, 120, kAccentGold, LV_TEXT_ALIGN_CENTER,
                                   LV_LABEL_LONG_CLIP);
     timer_big_label_ = MakeLabel(page_timer_, 4, 24, 120, kQaHex, LV_TEXT_ALIGN_CENTER,
@@ -163,28 +163,52 @@ void DashboardDisplay::SetupUI() {
     timer_alarms_label_ = MakeLabel(page_timer_, 4, 60, 120, kWeatherHex, LV_TEXT_ALIGN_LEFT);
     lv_obj_set_height(timer_alarms_label_, 78);
 
-    // --- Page 3: Conversation & Voice Interaction ---
-    page_chat_ = MakePageContainer(panel);
-    chat_state_label_ = MakeLabel(page_chat_, 4, 2, 76, kAccentGreen, LV_TEXT_ALIGN_LEFT,
+    // --- Page 3: Conversation & Voice Interaction (y=18..127; bottom y=128..159 is 16-band spectrum) ---
+    page_chat_ = MakePageContainer(panel, 110);
+    chat_state_label_ = MakeLabel(page_chat_, 4, 1, 120, kAccentGreen, LV_TEXT_ALIGN_LEFT,
                                   LV_LABEL_LONG_CLIP);
-    auto* wave_box = lv_obj_create(page_chat_);
-    lv_obj_remove_style_all(wave_box);
-    lv_obj_set_pos(wave_box, 82, 2);
-    lv_obj_set_size(wave_box, 42, 16);
-    for (int i = 0; i < 4; ++i) {
-        auto* wb = lv_obj_create(wave_box);
-        lv_obj_remove_style_all(wb);
-        lv_obj_set_size(wb, 6, 4);
-        lv_obj_set_style_radius(wb, 2, 0);
-        lv_obj_set_style_bg_color(wb, lv_color_hex(kAccentGreen), 0);
-        lv_obj_set_style_bg_opa(wb, LV_OPA_COVER, 0);
-        lv_obj_align(wb, LV_ALIGN_BOTTOM_LEFT, 2 + i * 10, 0);
-        chat_wave_bars_[i] = wb;
+    chat_q_label_ = MakeLabel(page_chat_, 4, 19, 120, kAirHex);
+    lv_obj_set_height(chat_q_label_, 34);
+    chat_a_label_ = MakeLabel(page_chat_, 4, 54, 120, kQaHex);
+    lv_obj_set_height(chat_a_label_, 54);
+
+    // --- Shared Bottom 16-Band Real-Time Acoustic Spectrum Dock (y=128..159) ---
+    spectrum_dock_ = lv_obj_create(panel);
+    lv_obj_remove_style_all(spectrum_dock_);
+    lv_obj_set_pos(spectrum_dock_, 0, kSpecDockY);
+    lv_obj_set_size(spectrum_dock_, 128, kSpecDockH);
+    lv_obj_set_style_bg_color(spectrum_dock_, lv_color_hex(0x05080F), 0);
+    lv_obj_set_style_bg_opa(spectrum_dock_, LV_OPA_COVER, 0);
+    lv_obj_remove_flag(spectrum_dock_, LV_OBJ_FLAG_SCROLLABLE);
+
+    // Subtle divider line on top of spectrum dock
+    auto* sep = lv_obj_create(spectrum_dock_);
+    lv_obj_remove_style_all(sep);
+    lv_obj_set_pos(sep, 4, 0);
+    lv_obj_set_size(sep, 120, 1);
+    lv_obj_set_style_bg_color(sep, lv_color_hex(0x1E2D45), 0);
+    lv_obj_set_style_bg_opa(sep, LV_OPA_COVER, 0);
+
+    for (int i = 0; i < kSpectrumBands; ++i) {
+        const int x = kSpecStartX + i * kSpecStepX;
+
+        auto* bar = lv_obj_create(spectrum_dock_);
+        lv_obj_remove_style_all(bar);
+        lv_obj_set_pos(bar, x, kSpecBaseY - 2);
+        lv_obj_set_size(bar, kSpecBarW, 2);
+        lv_obj_set_style_radius(bar, 1, 0);
+        lv_obj_set_style_bg_color(bar, lv_color_hex(0x1E6091), 0);
+        lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, 0);
+        spec_bars_[i] = bar;
+
+        auto* peak = lv_obj_create(spectrum_dock_);
+        lv_obj_remove_style_all(peak);
+        lv_obj_set_pos(peak, x, kSpecBaseY - 4);
+        lv_obj_set_size(peak, kSpecBarW, 2);
+        lv_obj_set_style_bg_color(peak, lv_color_hex(0xF8FAFC), 0);
+        lv_obj_set_style_bg_opa(peak, LV_OPA_COVER, 0);
+        spec_peaks_[i] = peak;
     }
-    chat_q_label_ = MakeLabel(page_chat_, 4, 22, 120, kAirHex);
-    lv_obj_set_height(chat_q_label_, 42);
-    chat_a_label_ = MakeLabel(page_chat_, 4, 66, 120, kQaHex);
-    lv_obj_set_height(chat_a_label_, 74);
 
     // --- Device Control Success Animation Overlay ---
     ctrl_overlay_ = lv_obj_create(panel);
@@ -208,13 +232,16 @@ void DashboardDisplay::SetupUI() {
 
     ctrl_icon_label_ = lv_label_create(ctrl_badge_);
     lv_obj_set_style_text_color(ctrl_icon_label_, lv_color_hex(0x08140F), 0);
-    lv_label_set_text(ctrl_icon_label_, "OK");
+    lv_label_set_text(ctrl_icon_label_, "✓");
     lv_obj_center(ctrl_icon_label_);
 
     ctrl_dev_label_ = MakeLabel(ctrl_overlay_, 4, 48, 106, kQaHex, LV_TEXT_ALIGN_CENTER,
                                 LV_LABEL_LONG_CLIP);
     ctrl_act_label_ = MakeLabel(ctrl_overlay_, 4, 68, 106, kAccentGreen, LV_TEXT_ALIGN_CENTER,
                                 LV_LABEL_LONG_CLIP);
+
+    // 60ms (~16.7 fps) LVGL timer for smooth real-time 16-band spectrum & peak decay
+    spec_timer_ = lv_timer_create(&DashboardDisplay::SpectrumTimerCb, 60, this);
 
     ui_ready_ = true;
     RenderTopBar();
@@ -225,7 +252,72 @@ void DashboardDisplay::SetupUI() {
     RenderVoiceState();
     lv_label_set_text(weather_label_, weather_text_.c_str());
     ApplyPageVisibility();
-    ESP_LOGI(TAG, "interactive multi-view dashboard UI ready");
+    ESP_LOGI(TAG, "interactive dashboard UI with 16-band real spectrum ready");
+}
+
+void DashboardDisplay::SpectrumTimerCb(lv_timer_t* timer) {
+    auto* self = static_cast<DashboardDisplay*>(lv_timer_get_user_data(timer));
+    if (self) {
+        self->RenderSpectrumFrame();
+    }
+}
+
+void DashboardDisplay::PushSpectrum(const uint8_t levels[kSpectrumBands]) {
+    std::lock_guard<std::mutex> lock(spec_mutex_);
+    for (int i = 0; i < kSpectrumBands; ++i) {
+        spec_target_[i] = levels[i] > 100 ? 100 : levels[i];
+    }
+}
+
+void DashboardDisplay::RenderSpectrumFrame() {
+    if (!ui_ready_ || !spectrum_dock_) return;
+    if (current_page_ != Page::kMusic && current_page_ != Page::kChat) {
+        return;
+    }
+
+    std::array<uint8_t, kSpectrumBands> target{};
+    {
+        std::lock_guard<std::mutex> lock(spec_mutex_);
+        target = spec_target_;
+    }
+
+    for (int i = 0; i < kSpectrumBands; ++i) {
+        const float tgt = static_cast<float>(target[i]);
+        // Fast attack upward, smooth gravity decay downward
+        if (tgt >= spec_curr_[i]) {
+            spec_curr_[i] = spec_curr_[i] * 0.25f + tgt * 0.75f;
+        } else {
+            spec_curr_[i] = std::max(0.0f, spec_curr_[i] - 5.5f);
+            if (spec_curr_[i] < tgt) spec_curr_[i] = tgt;
+        }
+
+        // Peak-hold cap with brief hold (~240ms) then smooth fall
+        if (spec_curr_[i] >= spec_peak_[i]) {
+            spec_peak_[i] = spec_curr_[i];
+            spec_peak_hold_[i] = 4;
+        } else if (spec_peak_hold_[i] > 0) {
+            --spec_peak_hold_[i];
+        } else {
+            spec_peak_[i] = std::max(spec_curr_[i], spec_peak_[i] - 3.2f);
+        }
+
+        // Quantize to 13 visible 2px steps (2..26px) for crisp hi-fi segmented bar feel
+        int h = static_cast<int>(std::lround((spec_curr_[i] / 100.0f) * kSpecMaxBarH));
+        h = std::clamp(h, 2, kSpecMaxBarH);
+        const int bar_y = kSpecBaseY - h;
+
+        int ph = static_cast<int>(std::lround((spec_peak_[i] / 100.0f) * kSpecMaxBarH));
+        ph = std::clamp(ph, 2, kSpecMaxBarH);
+        const int peak_y = std::max(2, kSpecBaseY - ph - 2);
+
+        lv_obj_set_y(spec_bars_[i], bar_y);
+        lv_obj_set_height(spec_bars_[i], h);
+        lv_obj_set_style_bg_color(spec_bars_[i], lv_color_hex(SpectrumLevelColor(spec_curr_[i])), 0);
+
+        lv_obj_set_y(spec_peaks_[i], peak_y);
+        const uint32_t peak_col = (spec_peak_[i] >= 70.0f) ? 0xFFE38A : 0xCBD5E1;
+        lv_obj_set_style_bg_color(spec_peaks_[i], lv_color_hex(peak_col), 0);
+    }
 }
 
 void DashboardDisplay::ApplyPageVisibility() {
@@ -242,6 +334,7 @@ void DashboardDisplay::ApplyPageVisibility() {
     set_vis(page_music_, current_page_ == Page::kMusic);
     set_vis(page_timer_, current_page_ == Page::kTimer);
     set_vis(page_chat_, current_page_ == Page::kChat);
+    set_vis(spectrum_dock_, current_page_ == Page::kMusic || current_page_ == Page::kChat);
     RenderTopBar();
 }
 
@@ -298,50 +391,6 @@ void DashboardDisplay::NextPage() {
     SetPage(static_cast<Page>(next), true);
 }
 
-void DashboardDisplay::StartEqAnimation(bool active) {
-    if (!ui_ready_ || eq_anim_running_ == active) return;
-    eq_anim_running_ = active;
-    for (int i = 0; i < 5; ++i) {
-        if (!eq_bars_[i]) continue;
-        lv_anim_delete(eq_bars_[i], AnimSetHeightCb);
-        if (active) {
-            lv_anim_t a;
-            lv_anim_init(&a);
-            lv_anim_set_var(&a, eq_bars_[i]);
-            lv_anim_set_exec_cb(&a, AnimSetHeightCb);
-            lv_anim_set_values(&a, 3, 12 + (i % 3) * 3);
-            lv_anim_set_duration(&a, 280 + i * 75);
-            lv_anim_set_reverse_duration(&a, 260 + i * 60);
-            lv_anim_set_repeat_count(&a, LV_ANIM_REPEAT_INFINITE);
-            lv_anim_start(&a);
-        } else {
-            lv_obj_set_height(eq_bars_[i], 4);
-        }
-    }
-}
-
-void DashboardDisplay::StartVoiceAnimation(bool active) {
-    if (!ui_ready_ || voice_anim_running_ == active) return;
-    voice_anim_running_ = active;
-    for (int i = 0; i < 4; ++i) {
-        if (!chat_wave_bars_[i]) continue;
-        lv_anim_delete(chat_wave_bars_[i], AnimSetHeightCb);
-        if (active) {
-            lv_anim_t a;
-            lv_anim_init(&a);
-            lv_anim_set_var(&a, chat_wave_bars_[i]);
-            lv_anim_set_exec_cb(&a, AnimSetHeightCb);
-            lv_anim_set_values(&a, 3, 14);
-            lv_anim_set_duration(&a, 220 + i * 65);
-            lv_anim_set_reverse_duration(&a, 220 + i * 65);
-            lv_anim_set_repeat_count(&a, LV_ANIM_REPEAT_INFINITE);
-            lv_anim_start(&a);
-        } else {
-            lv_obj_set_height(chat_wave_bars_[i], 4);
-        }
-    }
-}
-
 void DashboardDisplay::HideControlOverlay() {
     if (!ui_ready_ || !ctrl_overlay_) return;
     lv_anim_delete(ctrl_badge_, AnimSetSizeCenteredCb);
@@ -373,7 +422,6 @@ void DashboardDisplay::Tick1s() {
     }
 
     if (idle_return_s_ > 0) {
-        // Keep Music page up while playing, and Timer page up during final 60s
         const bool hold_music = (current_page_ == Page::kMusic && music_playing_);
         const bool hold_timer = (current_page_ == Page::kTimer && timer_rem_s_ > 0 && timer_rem_s_ <= 60);
         if (!hold_music && !hold_timer && --idle_return_s_ == 0) {
@@ -441,7 +489,7 @@ void DashboardDisplay::RenderMusic() {
     lv_label_set_text(music_vol_label_, vol_buf);
 
     lv_label_set_text(music_lrc_label_,
-                      music_lyric_.empty() ? (music_playing_ ? "♪ 正在播放..." : "按BOOT键切换页面")
+                      music_lyric_.empty() ? (music_playing_ ? "♪ 正在播放..." : "空闲待机中")
                                            : music_lyric_.c_str());
     lv_label_set_text(music_next_lrc_label_, music_next_lyric_.c_str());
 
@@ -460,7 +508,6 @@ void DashboardDisplay::RenderMusic() {
         snprintf(tbuf, sizeof(tbuf), "%s", music_playing_ ? "播放中" : "已暂停");
     }
     lv_label_set_text(music_time_label_, tbuf);
-    StartEqAnimation(music_playing_);
 }
 
 void DashboardDisplay::RenderTimer() {
@@ -487,25 +534,20 @@ void DashboardDisplay::RenderTimer() {
 
 void DashboardDisplay::RenderVoiceState() {
     if (!ui_ready_) return;
-    bool active = false;
     const char* txt = "待机中";
     uint32_t col = kMutedHex;
     if (voice_state_ == "listen") {
-        txt = "聆听中...";
+        txt = "● 正在聆听...";
         col = kAccentGreen;
-        active = true;
     } else if (voice_state_ == "think") {
-        txt = "思考中...";
+        txt = "● 思考中...";
         col = kAccentGold;
-        active = true;
     } else if (voice_state_ == "speak") {
-        txt = "回复中...";
+        txt = "● 小爱回复中...";
         col = kAccentCyan;
-        active = true;
     }
     lv_obj_set_style_text_color(chat_state_label_, lv_color_hex(col), 0);
     lv_label_set_text(chat_state_label_, txt);
-    StartVoiceAnimation(active);
 }
 
 void DashboardDisplay::UpdateAir(bool valid, float celsius, int humidity, int co2, float hcho,
@@ -625,7 +667,6 @@ void DashboardDisplay::ShowDeviceControl(bool ok, const std::string& device,
     lv_label_set_text(ctrl_act_label_, action.empty() ? (ok ? "控制成功" : "控制失败") : action.c_str());
     lv_obj_remove_flag(ctrl_overlay_, LV_OBJ_FLAG_HIDDEN);
 
-    // Bounce-in circle animation
     lv_anim_delete(ctrl_badge_, AnimSetSizeCenteredCb);
     lv_anim_t a;
     lv_anim_init(&a);
