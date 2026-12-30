@@ -22,94 +22,7 @@
 #include <esp_log.h>
 
 #include <cJSON.h>
-#include <cmath>
 #include <cstring>
-
-#ifdef CONFIG_YN038_TFT_DISPLAY
-namespace {
-class SpectrumTapAudioCodec : public NoAudioCodecSimplex {
-public:
-    SpectrumTapAudioCodec(int input_sample_rate, int output_sample_rate,
-                          gpio_num_t spk_bclk, gpio_num_t spk_ws, gpio_num_t spk_dout,
-                          gpio_num_t mic_sck, gpio_num_t mic_ws, gpio_num_t mic_din,
-                          DashboardDisplay** display_ptr)
-        : NoAudioCodecSimplex(input_sample_rate, output_sample_rate,
-                              spk_bclk, spk_ws, spk_dout,
-                              mic_sck, mic_ws, mic_din),
-          display_ptr_(display_ptr) {
-        constexpr float kPi = 3.14159265358979323846f;
-        for (int n = 0; n < kWinSize; ++n) {
-            hann_[n] = 0.5f * (1.0f - std::cos((2.0f * kPi * n) / (kWinSize - 1)));
-        }
-        static constexpr float kBandHz[DashboardDisplay::kSpectrumBands] = {
-            100.0f,  140.0f,  190.0f,  260.0f,
-            350.0f,  470.0f,  630.0f,  840.0f,
-            1120.0f, 1500.0f, 2000.0f, 2650.0f,
-            3500.0f, 4500.0f, 5600.0f, 6800.0f,
-        };
-        const float sr = static_cast<float>(input_sample_rate > 0 ? input_sample_rate : 16000);
-        for (int b = 0; b < DashboardDisplay::kSpectrumBands; ++b) {
-            coeff_[b] = 2.0f * std::cos((2.0f * kPi * kBandHz[b]) / sr);
-            // Gentle treble boost (+0 dB bass -> +9 dB treble) for balanced visual response
-            boost_db_[b] = static_cast<float>(b) * 0.6f;
-        }
-    }
-
-protected:
-    int Read(int16_t* dest, int samples) override {
-        const int n = NoAudioCodecSimplex::Read(dest, samples);
-        if (n <= 0 || !display_ptr_ || !(*display_ptr_)) {
-            return n;
-        }
-        // Throttle FFT to ~20 Hz (every ~800 samples at 16 kHz)
-        sample_accum_ += n;
-        if (sample_accum_ < 800 || n < kWinSize) {
-            return n;
-        }
-        sample_accum_ = 0;
-
-        float windowed[kWinSize];
-        float mean = 0.0f;
-        for (int i = 0; i < kWinSize; ++i) {
-            mean += static_cast<float>(dest[i]);
-        }
-        mean /= static_cast<float>(kWinSize);
-        for (int i = 0; i < kWinSize; ++i) {
-            windowed[i] = ((static_cast<float>(dest[i]) - mean) / 32768.0f) * hann_[i];
-        }
-
-        uint8_t levels[DashboardDisplay::kSpectrumBands];
-        for (int b = 0; b < DashboardDisplay::kSpectrumBands; ++b) {
-            const float c = coeff_[b];
-            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f;
-            for (int i = 0; i < kWinSize; ++i) {
-                s0 = windowed[i] + c * s1 - s2;
-                s2 = s1;
-                s1 = s0;
-            }
-            const float power = s1 * s1 + s2 * s2 - c * s1 * s2;
-            const float mag = std::sqrt(power > 0.0f ? power : 0.0f) / (kWinSize * 0.5f);
-            const float db = 20.0f * std::log10(mag + 1e-6f) + boost_db_[b];
-            // Map real acoustic range [-62 dB .. -12 dB] -> [0 .. 100]
-            float norm = (db + 62.0f) * 2.0f;
-            if (norm < 0.0f) norm = 0.0f;
-            if (norm > 100.0f) norm = 100.0f;
-            levels[b] = static_cast<uint8_t>(norm);
-        }
-        (*display_ptr_)->PushSpectrum(levels);
-        return n;
-    }
-
-private:
-    static constexpr int kWinSize = 256;
-    DashboardDisplay** display_ptr_;
-    float hann_[kWinSize] = {};
-    float coeff_[DashboardDisplay::kSpectrumBands] = {};
-    float boost_db_[DashboardDisplay::kSpectrumBands] = {};
-    int sample_accum_ = 0;
-};
-}  // namespace
-#endif
 
 class Yn038XiaozhiBoard : public WifiBoard {
 private:
@@ -279,6 +192,20 @@ private:
 
     void HandleBleMessage(const std::string& payload) {
         if (!display_) return;
+        // Fast single-packet 16-band spectrum frame: "S" + 16 hex chars (0..F -> 0..100%)
+        if (payload.size() == 1 + DashboardDisplay::kSpectrumBands && payload[0] == 'S') {
+            uint8_t levels[DashboardDisplay::kSpectrumBands];
+            for (int i = 0; i < DashboardDisplay::kSpectrumBands; ++i) {
+                char c = payload[1 + i];
+                int v = 0;
+                if (c >= '0' && c <= '9') v = c - '0';
+                else if (c >= 'a' && c <= 'f') v = 10 + (c - 'a');
+                else if (c >= 'A' && c <= 'F') v = 10 + (c - 'A');
+                levels[i] = static_cast<uint8_t>((v * 100) / 15);
+            }
+            display_->PushSpectrum(levels);
+            return;
+        }
         cJSON* root = cJSON_Parse(payload.c_str());
         if (root == nullptr) return;
 
@@ -442,18 +369,6 @@ public:
 #endif
 
     AudioCodec* GetAudioCodec() override {
-#ifdef CONFIG_YN038_TFT_DISPLAY
-        static SpectrumTapAudioCodec audio_codec(
-            AUDIO_INPUT_SAMPLE_RATE,
-            AUDIO_OUTPUT_SAMPLE_RATE,
-            AUDIO_I2S_SPK_GPIO_BCLK,
-            AUDIO_I2S_SPK_GPIO_LRCK,
-            AUDIO_I2S_SPK_GPIO_DOUT,
-            AUDIO_I2S_MIC_GPIO_SCK,
-            AUDIO_I2S_MIC_GPIO_WS,
-            AUDIO_I2S_MIC_GPIO_DIN,
-            &display_);
-#else
         static NoAudioCodecSimplex audio_codec(
             AUDIO_INPUT_SAMPLE_RATE,
             AUDIO_OUTPUT_SAMPLE_RATE,
@@ -463,7 +378,6 @@ public:
             AUDIO_I2S_MIC_GPIO_SCK,
             AUDIO_I2S_MIC_GPIO_WS,
             AUDIO_I2S_MIC_GPIO_DIN);
-#endif
         return &audio_codec;
     }
 };
